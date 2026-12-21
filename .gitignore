@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.pytest_cache/
+*.log
+.DS_Store
+
+# WorkBuddy 项目内部数据，不进作品集仓库
+.workbuddy/
+
