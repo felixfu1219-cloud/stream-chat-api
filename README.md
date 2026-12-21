@@ -49,3 +49,7 @@ requirements.txt
 Dockerfile
 .gitignore
 ```
+
+## 版本控制
+
+本项目使用 Git 管理，采用 Conventional Commits 规范提交。
