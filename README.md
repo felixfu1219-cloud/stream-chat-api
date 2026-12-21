@@ -4,6 +4,17 @@
 
 ## 当前进度
 
+### 基础部分（D1–D6，已完成）
+
+- [x] D1：Python 异步 `async/await`（`examples/hello_async.py`）
+- [x] D2：并发工具 `create_task` / `wait_for` / `async with`（`examples/d2_tasks.py`）
+- [x] D3：SSE 流式协议 + flush 对照实验（`examples/d3_sse.py`、`d3_flush_demo.py`）
+- [x] D4：Pandas 数据清洗（`examples/d4_cleaning.py`）
+- [x] D5：Git 规范与 GitHub 作品集仓库
+- [x] D6：Linux 基础命令与后台部署
+
+### API 实现（D7–D14）
+
 - [x] D7：项目骨架 + `/health` 健康检查接口
 - [ ] D8：路由与 Pydantic 参数校验
 - [ ] D9：`/chat` SSE 流式接口
