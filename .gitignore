@@ -7,6 +7,9 @@ venv/
 *.log
 .DS_Store
 
+# 压测生成的报告（运行产物，不进版本库）
+reports/
+
 # WorkBuddy 项目内部数据，不进作品集仓库
 .workbuddy/
 

@@ -1,11 +1,34 @@
 """FastAPI 应用入口。
 
-当前进度：阶段 0 · D7（项目骨架 + /health 接口）
-后续会在此文件中逐步添加 /chat 流式接口、鉴权、限流等。
+当前进度：阶段 0 · D12（日志与统一错误码）
+D7: /health；D8: Pydantic 校验 + /chat 回显骨架。
+D9: /chat/stream —— 用 StreamingResponse 实现 SSE 逐字输出。
+D10: /login 签发 JWT + 验签依赖，保护 /chat/stream 必须登录。
+D11: 滑动窗口限流 + 指数退避重试。
+D12: 请求日志中间件 + 全局统一错误信封。
 """
 
-from fastapi import FastAPI
-from pydantic import BaseModel
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
+from fastapi.security import OAuth2PasswordBearer
+from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from app import errors
+from app.errors import AppError
+from app.logging_config import get_logger, setup_logging
+from app.middleware import access_log_middleware
+from app.ratelimit import rate_limit_dependency  # D11: 限流依赖
+
+# D12: 初始化日志配置
+setup_logging()
+logger = get_logger("app.main")
 
 app = FastAPI(
     title="Stream Chat API",
@@ -13,7 +36,19 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# D12: 注册请求日志中间件，自动记录方法/路径/耗时/状态码并回传 X-Request-Id
+app.add_middleware(BaseHTTPMiddleware, dispatch=access_log_middleware)
 
+# D12: 注册全局异常处理器，把所有错误统一成信封格式
+app.add_exception_handler(AppError, errors.app_error_handler)
+app.add_exception_handler(RequestValidationError, errors.validation_error_handler)
+app.add_exception_handler(StarletteHTTPException, errors.http_exception_handler)
+app.add_exception_handler(Exception, errors.unhandled_error_handler)
+
+
+# ---------------------------------------------------------------------------
+# 模型定义（Pydantic）：声明数据的"形状"和校验规则
+# ---------------------------------------------------------------------------
 class HealthResponse(BaseModel):
     """健康检查响应体。"""
 
@@ -21,7 +56,257 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class ChatRequest(BaseModel):
+    """聊天请求体。
+
+    Field(...) 里的约束会在进入接口函数之前由 FastAPI 自动校验：
+    - min_length / max_length：字符串长度
+    - ge / le：数字的上下界（greater/less equal）
+    - description：会显示在 /docs 文档里
+    """
+
+    message: str = Field(
+        ...,                       # ... 表示必填
+        min_length=1,              # 不能是空字符串
+        max_length=1000,           # 最长 1000 字
+        description="用户发送的消息",
+    )
+    temperature: float = Field(
+        default=0.7,               # 默认值：不传时用 0.7
+        ge=0.0,                    # 最小值 0
+        le=2.0,                    # 最大值 2
+        description="生成温度，越大越随机",
+    )
+
+
+class ChatResponse(BaseModel):
+    """聊天响应体。
+
+    这里先做"回显"骨架，D9 接入真实模型后替换 reply 的来源。
+    """
+
+    reply: str
+    echo: str                      # 把用户原消息回显，方便验证参数传递
+    temperature: float
+
+
+# ---------------------------------------------------------------------------
+# 依赖注入（Depends）：可复用的"前置处理"逻辑
+# ---------------------------------------------------------------------------
+def get_request_id(x_request_id: str | None = Query(default=None)) -> str:
+    """从请求头/查询参数取 request id，供日志追踪使用。
+
+    这是 Depends 的最小示例：FastAPI 会在调用接口前先执行它，
+    把返回值注入到接口函数的参数里。真实项目里常用来做鉴权、取当前用户等。
+    """
+    return x_request_id or "no-request-id"
+
+
+# ---------------------------------------------------------------------------
+# D10: JWT 鉴权配置
+# ---------------------------------------------------------------------------
+SECRET_KEY = "d10-dev-secret-change-me-in-production"  # 生产环境必须从环境变量读
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+# "假用户库"：教学用，密码明文写死。真实项目要用数据库 + 密码哈希（bcrypt）。
+FAKE_USERS_DB = {
+    "alice": {"password": "alice123"},
+    "bob": {"password": "bob123"},
+}
+
+# OAuth2PasswordBearer：告诉 FastAPI 去哪找 token。
+# 它会从请求头 Authorization: Bearer <token> 里提取字符串；
+# 如果没带，自动返回 401，并且 /docs 的 Authorize 按钮会自动出现。
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login")
+
+
+class LoginRequest(BaseModel):
+    """登录请求体。"""
+
+    username: str = Field(..., description="用户名")
+    password: str = Field(..., description="密码")
+
+
+class TokenResponse(BaseModel):
+    """登录成功返回的令牌。"""
+
+    access_token: str
+    token_type: str = "bearer"
+
+
+class User(BaseModel):
+    """验签成功后注入到接口里的当前用户。"""
+
+    username: str
+
+
+def create_access_token(username: str, expires_delta: timedelta) -> str:
+    """签发 JWT：把用户名和一个过期时间打包签名。"""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": username,                 # subject：这个 token 代表谁
+        "iat": now,                      # issued at：签发时间
+        "exp": now + expires_delta,      # expiration：过期时间，PyJWT 自动校验
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def verify_token(token: str) -> dict:
+    """验证 JWT：验签名 + 验过期。失败抛 jwt 异常。"""
+    return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+
+
+async def get_current_user(token: str = Depends(oauth2_scheme)) -> User:
+    """鉴权依赖：从请求头取 token → 验签 → 返回当前用户。
+
+    这是 D8 的 Depends 机制的实战版：任何接口只要加上
+    `user: User = Depends(get_current_user)` 参数，就自动被保护——
+    token 缺失/伪造/过期时，这里直接抛 401，接口函数根本不会执行。
+
+    注意异常必须是 HTTPException 且带 WWW-Authenticate 头，
+    这样客户端才知道该用 Bearer 方式重发。
+    """
+    # D12: 用统一业务错误码，带 WWW-Authenticate 头（401 规范要求）
+    bearer_header = {"WWW-Authenticate": "Bearer"}
+    credentials_error = AppError(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        code=errors.CODE_TOKEN_INVALID,
+        message="无效的登录凭据",
+        headers=bearer_header,
+    )
+    try:
+        payload = verify_token(token)
+    except jwt.ExpiredSignatureError:
+        raise AppError(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code=errors.CODE_TOKEN_EXPIRED,
+            message="登录已过期，请重新登录",
+            headers=bearer_header,
+        )
+    except jwt.InvalidTokenError:
+        raise credentials_error
+
+    username = payload.get("sub")
+    if username not in FAKE_USERS_DB:
+        raise credentials_error
+    return User(username=username)
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
 @app.get("/health", response_model=HealthResponse, tags=["meta"])
 async def health() -> HealthResponse:
     """健康检查接口：确认服务存活与当前版本。"""
     return HealthResponse(status="ok", version=app.version)
+
+
+@app.post("/login", response_model=TokenResponse, tags=["auth"])
+async def login(credentials: LoginRequest) -> TokenResponse:
+    """登录接口：核对账号密码，成功则签发 JWT。
+
+    这是唯一"不需要带 token"就能访问的接口（否则你没法登录）。
+    密码校验这里用明文比对，真实项目要用 bcrypt 等哈希算法 + 数据库。
+    """
+    user = FAKE_USERS_DB.get(credentials.username)
+    if not user or user["password"] != credentials.password:
+        raise AppError(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code=errors.CODE_BAD_CREDENTIALS,
+            message="用户名或密码错误",
+        )
+    token = create_access_token(
+        credentials.username,
+        timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    return TokenResponse(access_token=token, token_type="bearer")
+
+
+@app.post("/chat", response_model=ChatResponse, tags=["chat"])
+async def chat(
+    payload: ChatRequest,                    # 请求体：Pydantic 模型，自动校验
+    request_id: str = Depends(get_request_id),  # 依赖注入的 request id
+) -> ChatResponse:
+    """聊天接口骨架：校验参数后回显消息。
+
+    暂时不做真实生成，reply 只是把消息拼一下。
+    D9 会把它改成 SSE 流式输出。
+    """
+    return ChatResponse(
+        reply=f"收到你的消息（request_id={request_id}）",
+        echo=payload.message,
+        temperature=payload.temperature,
+    )
+
+
+# ---------------------------------------------------------------------------
+# D9: SSE 流式输出
+# ---------------------------------------------------------------------------
+async def fake_token_stream(message: str):
+    """模拟大模型逐字生成。
+
+    真实项目里这里换成调用模型 API 的流式返回（如 OpenAI 的 stream=True），
+    每次 yield 一个 token。现在先把消息拆成字符，一个一个吐出来。
+    """
+    reply = f"你说的是「{message}」，这是一段模拟的流式回复。"
+    for char in reply:
+        yield char
+        await asyncio.sleep(0.05)  # 模拟生成延迟，让流式效果看得见
+
+
+async def event_stream(message: str, temperature: float, username: str):
+    """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
+
+    SSE 协议要点（D3 学过）：
+    - 每条消息格式：data: 内容\\n\\n（两个换行结尾）
+    - 结束信号：data: [DONE]\\n\\n
+    - 响应头 Content-Type: text/event-stream（在接口里设置）
+    """
+    # 先发一个"元数据"事件，带上当前用户和本次请求参数（D10 加 username）
+    yield f"data: [META] user={username} temperature={temperature}\n\n"
+
+    # 逐字推送正文
+    async for token in fake_token_stream(message):
+        yield f"data: {token}\n\n"
+
+    # 结束信号：客户端读到 [DONE] 就知道生成完毕
+    yield "data: [DONE]\n\n"
+
+
+@app.post("/chat/stream", tags=["chat"])
+async def chat_stream(
+    payload: ChatRequest,
+    current_user: User = Depends(get_current_user),  # D10: 必须登录才能调用
+    _rate: None = Depends(rate_limit_dependency),    # D11: 每 IP 限流
+):
+    """SSE 流式聊天接口（D10 需要登录，D11 加限流）。
+
+    注意和 /chat 的区别：
+    - /chat 返回 ChatResponse（一次性 JSON），response_model=ChatResponse
+    - /chat/stream 返回 StreamingResponse（逐块 SSE），没有 response_model
+    - /chat/stream 多了 Depends(get_current_user)，未登录直接 401
+
+    三个关键响应头（SSE 标准配置）：
+    - Content-Type: text/event-stream  → 告诉客户端这是事件流
+    - Cache-Control: no-cache          → 禁止缓存，保证实时
+    - X-Accel-Buffering: no            → 告诉 Nginx 不要缓冲（生产环境必需，
+                                          否则流式会被 Nginx 攒着一次性发出）
+    """
+    return StreamingResponse(
+        event_stream(payload.message, payload.temperature, current_user.username),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/items/{item_id}", tags=["demo"])
+async def read_item(
+    item_id: int,                                   # 路径参数
+    q: str | None = Query(default=None, max_length=20),  # Query 参数 + 校验
+) -> dict:
+    """演示路径参数与 Query 参数（D8 教学用，非产品接口）。"""
+    return {"item_id": item_id, "q": q}
