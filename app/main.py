@@ -30,6 +30,7 @@ from app.middleware import access_log_middleware
 from app.models import list_model_aliases  # D20-1: 模型别名注册表
 from app.prompts import list_personas  # D17: 可用 Prompt 模板列表
 from app.ratelimit import rate_limit_dependency  # D11: 限流依赖
+from app.session import append_turn, get_history, get_or_create  # D20-2: 会话记忆
 from app.usage import build_usage_event  # D19b: 用量事件格式化
 
 # D12: 初始化日志配置
@@ -92,6 +93,11 @@ class ChatRequest(BaseModel):
         default="fast",            # D20-1: 不传时用快速档，保持旧行为
         max_length=32,
         description=f"模型别名，可选：{', '.join(list_model_aliases())}",
+    )
+    session_id: str | None = Field(
+        default=None,              # D20-2: 不传则服务端新建会话，[META] 回传 id
+        max_length=64,
+        description="会话 ID，带上它可延续多轮对话记忆",
     )
 
 
@@ -265,6 +271,7 @@ async def event_stream(
     username: str,
     persona: str = "default",
     model: str = "fast",  # D20-1: 模型别名
+    session_id: str | None = None,  # D20-2: 会话 ID
 ):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
@@ -276,27 +283,39 @@ async def event_stream(
     D15 改动：正文数据源从 fake_token_stream 换成 llm_client.stream_chat。
     注意这一层完全不关心 token 来自真模型还是模拟流——它只负责"包装成 SSE"。
     这就是面向接口编程：换实现不动外壳，前端零改动。
+    D20-2 改动：入口取/建会话历史，流正常结束后把本轮问答写回会话。
     """
+    # D20-2: 会话必须在 [META] 之前准备好，这样客户端能拿到 session_id 用于下一轮
+    sid = get_or_create(session_id)
+    history = get_history(sid)
+
     # 先发一个"元数据"事件，带上当前用户和本次请求参数
-    # （D10 加 username，D17 加 persona，D20-1 加 model）
+    # （D10 加 username，D17 加 persona，D20-1 加 model，D20-2 加 session_id）
     yield (
         f"data: [META] user={username} temperature={temperature} "
-        f"persona={persona} model={model}\n\n"
+        f"persona={persona} model={model} session_id={sid}\n\n"
     )
 
     # D19b: 建一个空字典，让 stream_chat 在流结束时把 usage 写进来
     usage_sink: dict = {}
+    # D20-2: 收集正文 token，仅在流正常结束时写回会话（中途失败不写半截回复）
+    reply_parts: list[str] = []
+    succeeded = False
 
     # 逐 token 推送正文：数据源是 LLM 客户端（有 key 真模型 / 无 key 模拟）
     # D16 关键：HTTP 200 已发出，无法改状态码——流内部错误只能用 SSE 事件告知客户端。
     # 用 [ERROR] 事件携带业务码和消息，前端读到后按错误处理，而不是当成正文显示。
     # D17: 把 persona 透传给 stream_chat，由它决定用哪个 Prompt 模板。
     # D19b: 把 usage_sink 透传进去，流结束时捕获末块用量。
+    # D20-2: 把 history 透传进去，让模型看到多轮上下文。
     try:
         async for token in stream_chat(
-            message, temperature, persona=persona, usage_sink=usage_sink, model=model
+            message, temperature, persona=persona, usage_sink=usage_sink,
+            model=model, history=history,
         ):
+            reply_parts.append(token)
             yield f"data: {token}\n\n"
+        succeeded = True
     except LLMError as exc:
         logger.error("流式生成失败：%s（retryable=%s）", exc.message, exc.retryable)
         # 错误事件仍在 data: 通道里，前端约定：以 [ERROR] 开头的是错误
@@ -308,6 +327,10 @@ async def event_stream(
         event_text = build_usage_event(usage_sink["usage"])
         yield f"data: {event_text}\n\n"
         logger.info("用量记账 user=%s %s", username, event_text)
+
+    # D20-2: 流正常结束才把本轮问答写进历史，失败时保持历史干净
+    if succeeded and reply_parts:
+        append_turn(sid, message, "".join(reply_parts))
 
     # 结束信号：无论成功还是错误，都以 [DONE] 收尾，保证客户端能正确关闭连接
     yield "data: [DONE]\n\n"
@@ -339,6 +362,7 @@ async def chat_stream(
             current_user.username,
             payload.persona,
             payload.model,
+            payload.session_id,
         ),
         media_type="text/event-stream",
         headers={
