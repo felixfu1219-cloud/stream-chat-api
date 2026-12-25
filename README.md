@@ -252,7 +252,36 @@ Dockerfile
 - [x] D18：Function Calling（两阶段工具调用 + JSON Schema 定义 + tool_calls 回填循环；用户亲手填空实跑通过）
 - [x] D19：Token 成本控制与 usage 统计（流式 `stream_options.include_usage` 捕获末块 usage + 峰谷定价账单；用户亲手填空实跑通过）
 - [x] D19b：usage 接入主服务（`_real_stream` 末块捕获写入 `usage_sink`，`event_stream` 在 `[DONE]` 前发 `[USAGE]` 并记日志；集成测试 + 真实 DeepSeek 端到端验证通过）
-- [ ] D20：多模型客服问答机器人 + 阶段 1 验收
+- [x] D20：多模型客服问答机器人 + 阶段 1 验收
+  - D20-1：模型别名注册表（`app/models.py`：`fast→deepseek-flash`、`pro→deepseek-v4-pro`，未知回退）
+  - D20-2：多轮会话记忆（`app/session.py`：内存 session、6 轮裁剪、15 分钟 TTL、失败不写回）
+  - D20-3：客服人设 + 工具调用（`support` 模板 + `app/tools.py` 订单查询；两阶段 `tool_calls`，合并两轮 usage）
+  - D20-4：综合验收（`examples/test_d20_stage1.py`；全仓 12 个测试脚本全绿）
+
+### 阶段 1 验收结果
+
+真实客服综合场景（同一 `session_id` 两轮：查订单 A1001 → 追问送达时间）全部通过：
+
+| 能力 | 实现模块 | 验证要点 |
+|------|---------|---------|
+| SSE 流式 + 错误兜底 | `app/main.py` / `app/llm_client.py` | `[META] → 正文 → [USAGE] → [DONE]`；流内错误发 `[ERROR]` 且仍 `[DONE]` 收尾 |
+| 鉴权 / 限流 / 日志链 | `app/main.py` / `app/ratelimit.py` | 无 token 401、每 IP 每分钟 5 次第 6 次 429、`request_id` 贯穿 |
+| Prompt 工程 | `app/prompts.py` | 5 套模板（含 few-shot 分类与客服），未知 persona 回退不 500 |
+| 模型路由 | `app/models.py` | 别名透传至 SDK，`model=pro` 实际调用 `deepseek-v4-pro` |
+| 多轮记忆 | `app/session.py` | 第 2 轮 history 含上一轮问答；真实模型答出「你叫小明」 |
+| 工具调用 | `app/tools.py` / `app/llm_client.py` | 探测轮非流式决策 → 执行工具 → 生成轮流式；两轮 `thinking=disabled` |
+| 成本控制 | `app/usage.py` | 峰谷定价 + 缓存命中计费；末块 usage 与两轮 usage 合并记账 |
+
+一键回归全部 12 个测试脚本（阶段 0 + 阶段 1）：
+
+```bash
+for f in examples/test_*.py examples/d20_*_practice.py; do .venv/Scripts/python.exe "$f" || break; done
+```
+
+> **成本观察**：客服链路的 tools schema + System Prompt + Few-shot 每轮都计入输入 token，
+> 首次请求 `prompt=737 / cache_hit=0`（¥0.002114）；同一会话第 2 轮命中上下文缓存 `cache_hit=256`，
+> 费用降到 ¥0.000828（综合验收中因前缀已缓存，第 1 轮 `cache_hit=384`、¥0.001377）。
+> 缓存命中单价仅为未命中的 1/50，这是控制多轮 Agent 成本的关键杠杆。
 
 ### 配置 DeepSeek API key（可选）
 
