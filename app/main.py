@@ -27,6 +27,7 @@ from app.errors import AppError
 from app.llm_client import LLMError, stream_chat  # D15-D16: LLM 客户端（真实/模拟自动切换）
 from app.logging_config import get_logger, setup_logging
 from app.middleware import access_log_middleware
+from app.models import list_model_aliases  # D20-1: 模型别名注册表
 from app.prompts import list_personas  # D17: 可用 Prompt 模板列表
 from app.ratelimit import rate_limit_dependency  # D11: 限流依赖
 from app.usage import build_usage_event  # D19b: 用量事件格式化
@@ -86,6 +87,11 @@ class ChatRequest(BaseModel):
         default="default",         # D17: 不传时用默认模板，保持旧行为
         max_length=32,
         description=f"Prompt 模板名，可选：{', '.join(list_personas())}",
+    )
+    model: str = Field(
+        default="fast",            # D20-1: 不传时用快速档，保持旧行为
+        max_length=32,
+        description=f"模型别名，可选：{', '.join(list_model_aliases())}",
     )
 
 
@@ -253,7 +259,13 @@ async def chat(
 # ---------------------------------------------------------------------------
 # D9 → D15: SSE 流式输出（数据源已换成 LLM 客户端，外壳不变）
 # ---------------------------------------------------------------------------
-async def event_stream(message: str, temperature: float, username: str, persona: str = "default"):
+async def event_stream(
+    message: str,
+    temperature: float,
+    username: str,
+    persona: str = "default",
+    model: str = "fast",  # D20-1: 模型别名
+):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
     SSE 协议要点（D3 学过）：
@@ -265,8 +277,12 @@ async def event_stream(message: str, temperature: float, username: str, persona:
     注意这一层完全不关心 token 来自真模型还是模拟流——它只负责"包装成 SSE"。
     这就是面向接口编程：换实现不动外壳，前端零改动。
     """
-    # 先发一个"元数据"事件，带上当前用户和本次请求参数（D10 加 username，D17 加 persona）
-    yield f"data: [META] user={username} temperature={temperature} persona={persona}\n\n"
+    # 先发一个"元数据"事件，带上当前用户和本次请求参数
+    # （D10 加 username，D17 加 persona，D20-1 加 model）
+    yield (
+        f"data: [META] user={username} temperature={temperature} "
+        f"persona={persona} model={model}\n\n"
+    )
 
     # D19b: 建一个空字典，让 stream_chat 在流结束时把 usage 写进来
     usage_sink: dict = {}
@@ -277,7 +293,9 @@ async def event_stream(message: str, temperature: float, username: str, persona:
     # D17: 把 persona 透传给 stream_chat，由它决定用哪个 Prompt 模板。
     # D19b: 把 usage_sink 透传进去，流结束时捕获末块用量。
     try:
-        async for token in stream_chat(message, temperature, persona=persona, usage_sink=usage_sink):
+        async for token in stream_chat(
+            message, temperature, persona=persona, usage_sink=usage_sink, model=model
+        ):
             yield f"data: {token}\n\n"
     except LLMError as exc:
         logger.error("流式生成失败：%s（retryable=%s）", exc.message, exc.retryable)
@@ -315,7 +333,13 @@ async def chat_stream(
                                           否则流式会被 Nginx 攒着一次性发出）
     """
     return StreamingResponse(
-        event_stream(payload.message, payload.temperature, current_user.username, payload.persona),
+        event_stream(
+            payload.message,
+            payload.temperature,
+            current_user.username,
+            payload.persona,
+            payload.model,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

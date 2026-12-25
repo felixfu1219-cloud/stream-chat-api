@@ -20,6 +20,7 @@ import os
 from collections.abc import AsyncIterator
 
 from app.logging_config import get_logger
+from app.models import get_model  # D20-1: 模型别名 → 真实模型名
 from app.prompts import build_messages, get_template  # D17: Prompt 模板
 
 logger = get_logger("app.llm_client")
@@ -115,6 +116,7 @@ async def _open_stream(
     temperature: float,
     persona: str = "default",
     history: list[dict[str, str]] | None = None,
+    model: str = "fast",  # D20-1: 模型别名
 ):
     """建立到 DeepSeek 的流式连接（这一步失败才重试）。
 
@@ -133,7 +135,7 @@ async def _open_stream(
     )
     messages = build_messages(message, persona=persona, history=history)
     stream = await client.chat.completions.create(
-        model=DEEPSEEK_MODEL,
+        model=get_model(model),  # D20-1: 别名 → 真实模型名
         messages=messages,
         temperature=temperature,
         stream=True,
@@ -149,6 +151,7 @@ async def _real_stream(
     persona: str = "default",
     history: list[dict[str, str]] | None = None,
     usage_sink: dict | None = None,  # D19b: 可选容器，流结束时把 usage 写进来
+    model: str = "fast",  # D20-1: 模型别名
 ) -> AsyncIterator[str]:
     """真实流式调用：边生成边 yield（保持实时性）+ 建连阶段重试。
 
@@ -164,7 +167,7 @@ async def _real_stream(
     for attempt in range(1, 4):  # 最多 3 次
         client = None
         try:
-            client, stream = await _open_stream(message, temperature, persona, history)
+            client, stream = await _open_stream(message, temperature, persona, history, model)
             async with client:
                 async for chunk in stream:
                     # D19b: 捕获末块 usage 并写进 usage_sink（转成纯 dict，与 SDK 解耦）
@@ -213,6 +216,7 @@ async def stream_chat(
     persona: str = "default",
     history: list[dict[str, str]] | None = None,
     usage_sink: dict | None = None,  # D19b: 可选容器，流结束时把 usage 写进来
+    model: str = "fast",  # D20-1: 模型别名，见 app.models
 ) -> AsyncIterator[str]:
     """统一入口：根据是否有 key 选择真实/模拟流。
 
@@ -233,6 +237,6 @@ async def stream_chat(
     if use_mock:
         stream: AsyncIterator[str] = _mock_stream(message, temperature)
     else:
-        stream = _real_stream(message, temperature, persona, history, usage_sink)
+        stream = _real_stream(message, temperature, persona, history, usage_sink, model)
     async for token in stream:
         yield token

@@ -89,7 +89,7 @@ async def test_todo_b_event():
     """TODO B：event_stream 在正文后、[DONE] 前发 [USAGE] 事件。"""
     print("\n=== TODO B：event_stream 发 [USAGE] 事件 ===")
 
-    async def fake_stream_chat(message, temperature, persona="default", usage_sink=None):
+    async def fake_stream_chat(message, temperature, persona="default", usage_sink=None, model="fast"):
         yield "你"
         yield "好"
         if usage_sink is not None:
