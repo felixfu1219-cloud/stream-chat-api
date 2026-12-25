@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator
 from app.logging_config import get_logger
 from app.models import get_model  # D20-1: 模型别名 → 真实模型名
 from app.prompts import build_messages, get_template  # D17: Prompt 模板
+from app.tools import TOOLS, execute_tool  # D20-3: 客服工具集
 
 logger = get_logger("app.llm_client")
 
@@ -240,3 +241,117 @@ async def stream_chat(
         stream = _real_stream(message, temperature, persona, history, usage_sink, model)
     async for token in stream:
         yield token
+
+
+# ---------------------------------------------------------------------------
+# D20-3: 工具调用 + 流式生成（客服机器人）
+# ---------------------------------------------------------------------------
+USAGE_KEYS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "prompt_cache_hit_tokens",
+    "prompt_cache_miss_tokens",
+)
+
+
+def _usage_to_dict(usage) -> dict[str, int] | None:
+    """把 SDK usage 对象或 dict 统一转成纯 dict（不依赖 openai 类型）。"""
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return {k: (usage.get(k) or 0) for k in USAGE_KEYS}
+    return {k: (getattr(usage, k, 0) or 0) for k in USAGE_KEYS}
+
+
+async def stream_chat_with_tools(
+    message: str,
+    temperature: float = 0.7,
+    persona: str = "support",
+    history: list[dict[str, str]] | None = None,
+    usage_sink: dict | None = None,
+    model: str = "fast",
+) -> AsyncIterator[str]:
+    """两阶段工具调用 + 流式最终答复（D20-3）。
+
+    为什么第 1 轮不走流式？
+        流式下 tool_calls.arguments 是分片到达的，要增量拼 JSON，复杂度高；
+        工程上更稳的做法是"探测轮非流式决策 → 执行工具 → 生成轮流式输出"：
+        只有真正需要调工具时才多一次非流式往返，普通聊天仍保持原有纯流式链路。
+
+    关键约束（D18 踩过的坑）：
+        两轮都必须传 thinking: disabled，否则第 2 轮报 400
+        "The reasoning_content in the thinking mode must be passed back"。
+        第 2 轮不再传 tools，避免模型又想调工具形成死循环。
+
+    不做重试的原因：
+        工具可能有写操作/副作用，盲目重试会造成重复执行；
+        异常统一归类成 LLMError，由 SSE 层发 [ERROR] 事件告知客户端。
+    """
+    from openai import APIError, AsyncOpenAI
+
+    usage_parts: list[dict[str, int] | None] = []
+    try:
+        async with AsyncOpenAI(
+            api_key=os.environ["DEEPSEEK_API_KEY"],
+            base_url=DEEPSEEK_BASE_URL,
+            timeout=LLM_REQUEST_TIMEOUT,
+        ) as client:
+            messages = build_messages(message, persona=persona, history=history)
+            model_name = get_model(model)
+
+            # 第 1 轮：非流式，带 tools，让模型决定要不要查订单
+            resp1 = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                temperature=temperature,
+                tools=TOOLS,
+                extra_body={"thinking": THINKING_DISABLED},
+            )
+            usage_parts.append(_usage_to_dict(resp1.usage))
+            assistant_msg = resp1.choices[0].message
+
+            if assistant_msg.tool_calls:
+                messages.append(assistant_msg.model_dump())
+                for tc in assistant_msg.tool_calls:
+                    result = execute_tool(tc.function.name, tc.function.arguments)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,  # 必须对应 tool_call 的 id
+                        "content": str(result),  # tool 消息 content 必须是字符串
+                    })
+
+                # 第 2 轮：流式生成最终答复（不传 tools，thinking 仍需 disabled）
+                stream = await client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    temperature=temperature,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    extra_body={"thinking": THINKING_DISABLED},
+                )
+                async for chunk in stream:
+                    if chunk.usage is not None:
+                        usage_parts.append(_usage_to_dict(chunk.usage))
+                    if not chunk.choices:
+                        continue
+                    if chunk.choices[0].delta.content:
+                        yield chunk.choices[0].delta.content
+            elif assistant_msg.content:
+                # 模型没调用工具，直接输出第 1 轮的答案（SSE 允许任意粒度 chunk）
+                yield assistant_msg.content
+
+        # 合并两轮 usage，复用 D19b 的 usage_sink → [USAGE] 链路
+        if usage_sink is not None and any(
+            u and any(u.values()) for u in usage_parts
+        ):
+            usage_sink["usage"] = {
+                k: sum((u[k] if u else 0) for u in usage_parts) for k in USAGE_KEYS
+            }
+    except Exception as exc:
+        llm_err = (
+            _classify_sdk_error(exc) if isinstance(exc, APIError)
+            else LLMError(f"客服工具调用失败：{exc}", retryable=False, original=exc)
+        )
+        logger.warning("客服工具调用失败：%s", llm_err.message)
+        raise llm_err

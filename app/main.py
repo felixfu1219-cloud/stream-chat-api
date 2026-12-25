@@ -24,7 +24,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import errors
 from app.errors import AppError
-from app.llm_client import LLMError, stream_chat  # D15-D16: LLM 客户端（真实/模拟自动切换）
+from app.llm_client import (  # D15-D16/D20-3: LLM 客户端（真实/模拟自动切换 + 工具调用）
+    LLMError,
+    stream_chat,
+    stream_chat_with_tools,
+)
 from app.logging_config import get_logger, setup_logging
 from app.middleware import access_log_middleware
 from app.models import list_model_aliases  # D20-1: 模型别名注册表
@@ -98,6 +102,10 @@ class ChatRequest(BaseModel):
         default=None,              # D20-2: 不传则服务端新建会话，[META] 回传 id
         max_length=64,
         description="会话 ID，带上它可延续多轮对话记忆",
+    )
+    use_tools: bool = Field(
+        default=False,             # D20-3: 开启后走两阶段工具调用（需真实 API key）
+        description="是否启用客服工具调用（如查询订单状态）",
     )
 
 
@@ -272,6 +280,7 @@ async def event_stream(
     persona: str = "default",
     model: str = "fast",  # D20-1: 模型别名
     session_id: str | None = None,  # D20-2: 会话 ID
+    use_tools: bool = False,  # D20-3: 是否启用工具调用
 ):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
@@ -290,10 +299,10 @@ async def event_stream(
     history = get_history(sid)
 
     # 先发一个"元数据"事件，带上当前用户和本次请求参数
-    # （D10 加 username，D17 加 persona，D20-1 加 model，D20-2 加 session_id）
+    # （D10 username，D17 persona，D20-1 model，D20-2 session_id，D20-3 use_tools）
     yield (
         f"data: [META] user={username} temperature={temperature} "
-        f"persona={persona} model={model} session_id={sid}\n\n"
+        f"persona={persona} model={model} session_id={sid} use_tools={int(use_tools)}\n\n"
     )
 
     # D19b: 建一个空字典，让 stream_chat 在流结束时把 usage 写进来
@@ -308,8 +317,10 @@ async def event_stream(
     # D17: 把 persona 透传给 stream_chat，由它决定用哪个 Prompt 模板。
     # D19b: 把 usage_sink 透传进去，流结束时捕获末块用量。
     # D20-2: 把 history 透传进去，让模型看到多轮上下文。
+    # D20-3: use_tools=True 时切换到两阶段工具调用链路，其余请求保持纯流式不变。
+    chat_fn = stream_chat_with_tools if use_tools else stream_chat
     try:
-        async for token in stream_chat(
+        async for token in chat_fn(
             message, temperature, persona=persona, usage_sink=usage_sink,
             model=model, history=history,
         ):
@@ -363,6 +374,7 @@ async def chat_stream(
             payload.persona,
             payload.model,
             payload.session_id,
+            payload.use_tools,
         ),
         media_type="text/event-stream",
         headers={
