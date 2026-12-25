@@ -197,6 +197,8 @@ docker run -p 8000:8000 stream-chat-api
 app/
   __init__.py
   main.py            # 应用入口、模型定义、路由、JWT 鉴权依赖
+  llm_client.py      # D15-D17: LLM 客户端（真实/模拟切换 + 错误处理 + Prompt 接入）
+  prompts.py         # D17: Prompt 模板注册表 + messages 组装
   ratelimit.py       # D11: 滑动窗口限流 + 指数退避重试
   errors.py          # D12: 统一错误信封 + 全局异常处理器
   logging_config.py  # D12: 日志配置
@@ -210,7 +212,10 @@ examples/
   regex_demo.py                         # D8: 正则入门
   d10_jwt_demo.py                       # D10: JWT 原理演示
   d11_retry_demo.py                     # D11: 重试演示
-  test_d8.py ~ test_d12.py              # 各阶段测试
+  d15_llm_demo.py                       # D15: 非流式 vs 流式对比
+  d17_prompt_demo.py                    # D17: Prompt 模板与 messages 组装
+  d17_compare_live.py                   # D17: 真实 API 效果对比
+  test_d8.py ~ test_d12.py, test_d16, test_d17  # 各阶段测试
 notes/
   D6.md, D6_练习任务.md                  # D6 学习笔记
 locustfile.py        # D13: 压测脚本
@@ -239,13 +244,89 @@ Dockerfile
 
 本项目使用 Git 管理，采用 [Conventional Commits](https://www.conventionalcommits.org/) 规范提交（`feat:` / `fix:` / `docs:` / `chore:` 等前缀）。远程仓库：<https://github.com/felixfu1219-cloud/stream-chat-api>
 
+## 阶段 1 进展（LLM API 与 Prompt 工程）
+
+- [x] D15：接入 DeepSeek（`app/llm_client.py` 统一客户端，有 key 走真实 API、无 key 降级模拟流）
+- [x] D16：错误处理 + 端到端跑通（SDK 异常分类 / 建连阶段指数退避重试 / 流内 `[ERROR]` 事件；真实 DeepSeek 验证通过）
+- [x] D17：Prompt 工程（`app/prompts.py` 模板注册表 + 四要素 System Prompt + Few-shot + 多轮历史；实测对比 529→28 字）
+- [x] D18：Function Calling（两阶段工具调用 + JSON Schema 定义 + tool_calls 回填循环；用户亲手填空实跑通过）
+- [x] D19：Token 成本控制与 usage 统计（流式 `stream_options.include_usage` 捕获末块 usage + 峰谷定价账单；用户亲手填空实跑通过）
+- [x] D19b：usage 接入主服务（`_real_stream` 末块捕获写入 `usage_sink`，`event_stream` 在 `[DONE]` 前发 `[USAGE]` 并记日志；集成测试 + 真实 DeepSeek 端到端验证通过）
+- [ ] D20：多模型客服问答机器人 + 阶段 1 验收
+
+### 配置 DeepSeek API key（可选）
+
+`/chat/stream` 的数据源由 `app/llm_client.py` 统一封装：
+
+- **已设 `DEEPSEEK_API_KEY`** → 调用真实 DeepSeek API（`deepseek-flash` 模型，关闭思考模式降低首字延迟）
+- **未设 key** → 自动降级到本地模拟流，接口形态完全一致，方便无 key 时跑通全链路
+
+设置方式（设置后无需改代码，重启服务即可切换）：
+
+```bash
+# Git Bash
+export DEEPSEEK_API_KEY="sk-你的key"
+# PowerShell
+$env:DEEPSEEK_API_KEY="sk-你的key"
+```
+
+独立验证脚本：`examples/d15_llm_demo.py`（对比非流式与流式的 token 到达时机）、`examples/test_d16.py`（错误处理与流式协议测试）。
+
+### Prompt 工程（D17）
+
+Prompt 从写死的字符串升级为 `app/prompts.py` 里的模板注册表，改提示词不碰调用代码。每个模板按**角色 / 任务 / 约束 / 格式**四要素编写：
+
+| persona | 说明 | 实测效果（同一问题，temperature=0.3） |
+|---------|------|----------------------------------------|
+| `default` | 友好中文助手（D15 原始行为） | 529 字，自由发挥 |
+| `concise` | 一句话、30 字内、无客套话 | **28 字**，约束要素生效 |
+| `teacher` | 先结论 → 分点 → 代码示例 | 928 字，严格三段结构 |
+| `classifier` | Few-shot 情感分类，只输出 JSON | 稳定输出 `{"sentiment": "..."}` |
+
+调用时通过 `persona` 字段选择模板，`[META]` 事件会回显当前 persona：
+
+```bash
+# 中文 body 用 \u 转义；Alpine 分类器用 few-shot 教模型输出格式
+curl.exe -N -X POST http://127.0.0.1:8000/chat/stream \
+  -H "Authorization: Bearer <TOKEN>" -H "Content-Type: application/json" \
+  -d '{"message":"\u8fd9bug\u6c14\u6b7b\u6211\u4e86","persona":"classifier"}'
+```
+
+`build_messages()` 按固定顺序组装：`system → few-shot 样例对 → 多轮历史 → 本轮 user`（本轮输入永远最后，模型对它最敏感）。未知 persona 自动回退 `default`，不会 500。多轮历史为 D20 客服机器人打基础。
+
+验证脚本：`examples/d17_prompt_demo.py`（本地看 messages 组装）、`examples/d17_compare_live.py`（真实 API 效果对比）、`examples/test_d17.py`（7 组结构测试）。
+
+### Function Calling（D18）
+
+模型本身不执行函数，只"提出请求"（`tool_calls`）——程序执行后把结果以 `role="tool"` 消息回填，模型再生成自然语言回答。这是所有 Agent 的底层机制。
+
+完整实现见 `examples/d18_solution.py`，核心是两阶段调用：
+
+```python
+# 第 1 轮：带 tools 定义问模型
+resp1 = await client.chat.completions.create(
+    model="deepseek-flash", messages=messages, tools=TOOLS,
+    extra_body={"thinking": {"type": "disabled"}},
+)
+message = resp1.choices[0].message
+# 检查 message.tool_calls → 执行函数 → 构造 {"role":"tool","tool_call_id":id,"content":结果}
+
+# 第 2 轮：把工具结果回填，让模型生成回答
+resp2 = await client.chat.completions.create(
+    model="deepseek-flash", messages=messages,  # 注意：也要传 thinking: disabled
+)
+```
+
+> **踩坑记录**：两轮都传 `thinking: disabled` 保持模式一致，否则第 2 轮报 400 `reasoning_content must be passed back`。这是多轮工具调用最常见的坑。
+
+练习方式：`examples/d18_practice.py` 是填空版（4 个 TODO），`examples/d18_solution.py` 是参考答案。先自己写，卡住再对照。
+
+**流式错误处理（D16）**：SSE 流一旦开始，HTTP 200 已发出无法改状态码。因此 LLM 失败时，服务端在流内发一条 `data: [ERROR] code=LLM_ERROR message=...` 事件，前端读到 `[ERROR]` 前缀按错误处理，而不是当正文显示；随后仍以 `[DONE]` 收尾。重试只在**建连阶段**做（此时还没吐 token，重试安全），一旦开始生成就不再重试——避免用户看到重复内容。
+
+> 真实模型的 chunk 是词/短语粒度（如"我是"、" your"），一个 token 可能 1~N 个字，不是严格一字一字。前端只管拼接 `data:` 内容即可，不要假设一个 chunk 一个字。
+
 ## 后续规划
 
-阶段 0 打好了工程底座，接下来的路线：
-
-- **阶段 1（第 3–5 周）**：接入真实 LLM API（OpenAI 兼容接口），保留现有 SSE 外壳不改动前端；Prompt 工程、Few-shot、JSON mode / Function Calling、Token 成本控制。项目升级为多模型客服问答机器人。
 - **阶段 2**：RAG 检索增强（向量库、文档切分、召回重排）
 - **阶段 3**：Agent 与工具调用、Evals 评估体系
 - **阶段 4**：Docker / CI-CD 完整部署
-
-> 当前流式回复为模拟生成（`fake_token_stream`），阶段 1 将替换为真实模型流式输出。

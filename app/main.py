@@ -1,14 +1,16 @@
 """FastAPI 应用入口。
 
-当前进度：阶段 0 · D12（日志与统一错误码）
-D7: /health；D8: Pydantic 校验 + /chat 回显骨架。
-D9: /chat/stream —— 用 StreamingResponse 实现 SSE 逐字输出。
-D10: /login 签发 JWT + 验签依赖，保护 /chat/stream 必须登录。
-D11: 滑动窗口限流 + 指数退避重试。
-D12: 请求日志中间件 + 全局统一错误信封。
+阶段 0（D1-D14）已完成：健康检查、Pydantic 校验、SSE 流式、JWT 鉴权、
+限流重试、统一错误码、访问日志、Locust 压测。
+
+阶段 1（D15 起）：接入真实 LLM。
+D15: 引入 app/llm_client.py，/chat/stream 的数据源从假流式换成 LLM 客户端
+     （有 DEEPSEEK_API_KEY 走真实 DeepSeek，无 key 自动降级模拟流）。
+     SSE 外壳（event_stream / StreamingResponse）保持不变。
+D17: 引入 app/prompts.py，Prompt 从写死的字符串升级成可配置模板；
+     ChatRequest 加 persona 字段，前端可切换 default/concise/teacher/classifier。
 """
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -22,9 +24,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import errors
 from app.errors import AppError
+from app.llm_client import LLMError, stream_chat  # D15-D16: LLM 客户端（真实/模拟自动切换）
 from app.logging_config import get_logger, setup_logging
 from app.middleware import access_log_middleware
+from app.prompts import list_personas  # D17: 可用 Prompt 模板列表
 from app.ratelimit import rate_limit_dependency  # D11: 限流依赖
+from app.usage import build_usage_event  # D19b: 用量事件格式化
 
 # D12: 初始化日志配置
 setup_logging()
@@ -76,6 +81,11 @@ class ChatRequest(BaseModel):
         ge=0.0,                    # 最小值 0
         le=2.0,                    # 最大值 2
         description="生成温度，越大越随机",
+    )
+    persona: str = Field(
+        default="default",         # D17: 不传时用默认模板，保持旧行为
+        max_length=32,
+        description=f"Prompt 模板名，可选：{', '.join(list_personas())}",
     )
 
 
@@ -241,36 +251,47 @@ async def chat(
 
 
 # ---------------------------------------------------------------------------
-# D9: SSE 流式输出
+# D9 → D15: SSE 流式输出（数据源已换成 LLM 客户端，外壳不变）
 # ---------------------------------------------------------------------------
-async def fake_token_stream(message: str):
-    """模拟大模型逐字生成。
-
-    真实项目里这里换成调用模型 API 的流式返回（如 OpenAI 的 stream=True），
-    每次 yield 一个 token。现在先把消息拆成字符，一个一个吐出来。
-    """
-    reply = f"你说的是「{message}」，这是一段模拟的流式回复。"
-    for char in reply:
-        yield char
-        await asyncio.sleep(0.05)  # 模拟生成延迟，让流式效果看得见
-
-
-async def event_stream(message: str, temperature: float, username: str):
+async def event_stream(message: str, temperature: float, username: str, persona: str = "default"):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
     SSE 协议要点（D3 学过）：
     - 每条消息格式：data: 内容\\n\\n（两个换行结尾）
     - 结束信号：data: [DONE]\\n\\n
     - 响应头 Content-Type: text/event-stream（在接口里设置）
+
+    D15 改动：正文数据源从 fake_token_stream 换成 llm_client.stream_chat。
+    注意这一层完全不关心 token 来自真模型还是模拟流——它只负责"包装成 SSE"。
+    这就是面向接口编程：换实现不动外壳，前端零改动。
     """
-    # 先发一个"元数据"事件，带上当前用户和本次请求参数（D10 加 username）
-    yield f"data: [META] user={username} temperature={temperature}\n\n"
+    # 先发一个"元数据"事件，带上当前用户和本次请求参数（D10 加 username，D17 加 persona）
+    yield f"data: [META] user={username} temperature={temperature} persona={persona}\n\n"
 
-    # 逐字推送正文
-    async for token in fake_token_stream(message):
-        yield f"data: {token}\n\n"
+    # D19b: 建一个空字典，让 stream_chat 在流结束时把 usage 写进来
+    usage_sink: dict = {}
 
-    # 结束信号：客户端读到 [DONE] 就知道生成完毕
+    # 逐 token 推送正文：数据源是 LLM 客户端（有 key 真模型 / 无 key 模拟）
+    # D16 关键：HTTP 200 已发出，无法改状态码——流内部错误只能用 SSE 事件告知客户端。
+    # 用 [ERROR] 事件携带业务码和消息，前端读到后按错误处理，而不是当成正文显示。
+    # D17: 把 persona 透传给 stream_chat，由它决定用哪个 Prompt 模板。
+    # D19b: 把 usage_sink 透传进去，流结束时捕获末块用量。
+    try:
+        async for token in stream_chat(message, temperature, persona=persona, usage_sink=usage_sink):
+            yield f"data: {token}\n\n"
+    except LLMError as exc:
+        logger.error("流式生成失败：%s（retryable=%s）", exc.message, exc.retryable)
+        # 错误事件仍在 data: 通道里，前端约定：以 [ERROR] 开头的是错误
+        yield f"data: [ERROR] code=LLM_ERROR message={exc.message}\n\n"
+
+    # D19b: 正文发完后，在 [DONE] 之前补发 [USAGE] 事件并记成本日志
+    # 模拟流 / 出错时 usage_sink 为空，跳过；客户端读到 [DONE] 就关连接，顺序不能反
+    if "usage" in usage_sink:
+        event_text = build_usage_event(usage_sink["usage"])
+        yield f"data: {event_text}\n\n"
+        logger.info("用量记账 user=%s %s", username, event_text)
+
+    # 结束信号：无论成功还是错误，都以 [DONE] 收尾，保证客户端能正确关闭连接
     yield "data: [DONE]\n\n"
 
 
@@ -294,7 +315,7 @@ async def chat_stream(
                                           否则流式会被 Nginx 攒着一次性发出）
     """
     return StreamingResponse(
-        event_stream(payload.message, payload.temperature, current_user.username),
+        event_stream(payload.message, payload.temperature, current_user.username, payload.persona),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
