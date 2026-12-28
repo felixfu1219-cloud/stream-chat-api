@@ -29,26 +29,27 @@ def _get_order_status(args: dict) -> dict:
     return {"order_id": order_id, **order}
 
 
+# D29: 订单工具定义独立成常量，供 D32 组合注册中心（订单 + 知识库）复用
+ORDER_TOOL_SPEC = ToolSpec(
+    name="get_order_status",
+    description="按订单号查询订单状态、商品名称、预计送达时间与金额",
+    parameters={
+        "type": "object",
+        "properties": {
+            "order_id": {
+                "type": "string",
+                "description": "订单号，形如 A1001",
+            },
+        },
+        "required": ["order_id"],
+    },
+    handler=_get_order_status,
+    side_effect=False,
+)
+
 # 默认注册中心：D30 起 Agent 从这里取 schemas() 与 safe_call()
 REGISTRY = ToolRegistry()
-REGISTRY.register(
-    ToolSpec(
-        name="get_order_status",
-        description="按订单号查询订单状态、商品名称、预计送达时间与金额",
-        parameters={
-            "type": "object",
-            "properties": {
-                "order_id": {
-                    "type": "string",
-                    "description": "订单号，形如 A1001",
-                },
-            },
-            "required": ["order_id"],
-        },
-        handler=_get_order_status,
-        side_effect=False,
-    )
-)
+REGISTRY.register(ORDER_TOOL_SPEC)
 
 # 兼容阶段 1 的常量与分发器
 TOOLS: list[dict] = REGISTRY.schemas()

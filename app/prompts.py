@@ -127,6 +127,22 @@ PROMPTS: dict[str, PromptTemplate] = {
             ),
         ),
     ),
+    # ⑦ D32 售后 Agent 模板：订单工具 + 知识库工具组合，先核实再给结论
+    "agent_support": PromptTemplate(
+        name="agent_support",
+        description="电商售后 Agent：先查订单状态，再检索售后政策，综合两者给结论",
+        system=(
+            "角色：电商平台售后 Agent。\n"
+            "任务：处理退换货、退款到账与配送运费咨询。涉及具体订单时，必须先调用 get_order_status 核实订单状态；"
+            "涉及规则/政策时，必须调用 search_knowledge 检索售后政策知识库（可换不同关键词多次检索）。\n"
+            "约束：只依据工具返回的订单数据与政策原文回答，不编造订单状态、时限或金额；"
+            "工具返回错误或知识库无命中时如实告知；单次回复不超过 4 句话。\n"
+            "格式：先给明确结论（能/不能/需满足什么条件），再分别列出订单状态依据与政策依据；"
+            "引用政策时标注来源文件名与标题。"
+        ),
+        # 不放 few-shot：样例里的 assistant 文本无法携带 tool_calls，
+        # 反而会诱导模型「只说不调用」，工具型 Agent 只靠 system 指令约束。
+    ),
     # ⑥ RAG 模板：D25 带引用回答，只依据注入的 [1][2] 资料块
     "rag": PromptTemplate(
         name="rag",
