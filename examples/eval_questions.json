@@ -1,0 +1,106 @@
+[
+  {
+    "id": "Q01",
+    "question": "怎么登录？",
+    "answerable": true,
+    "expected_sources": ["api_guide.md"],
+    "expected_keywords": ["login", "JWT"],
+    "reference": "调用 /login 传入用户名与密码获取 JWT access_token，有效期 30 分钟"
+  },
+  {
+    "id": "Q02",
+    "question": "调用流式接口需要在请求头带什么？",
+    "answerable": true,
+    "expected_sources": ["api_guide.md"],
+    "expected_keywords": ["Authorization", "Bearer"],
+    "reference": "请求头携带 Authorization: Bearer <token>"
+  },
+  {
+    "id": "Q03",
+    "question": "每个 IP 每分钟最多请求几次，超限返回什么？",
+    "answerable": true,
+    "expected_sources": ["api_guide.md"],
+    "expected_keywords": ["429", "Retry-After"],
+    "reference": "每个客户端 IP 每分钟最多 5 次，超限返回 429 与 Retry-After 头"
+  },
+  {
+    "id": "Q04",
+    "question": "真实模型调用结束时会发送哪些统计事件？",
+    "answerable": true,
+    "expected_sources": ["api_guide.md"],
+    "expected_keywords": ["USAGE", "DONE"],
+    "reference": "在 [DONE] 前发送 [USAGE]，含 prompt/completion/total/cache_hit/cost/peak"
+  },
+  {
+    "id": "Q05",
+    "question": "多轮会话记忆保留几轮，多久不活跃会过期？",
+    "answerable": true,
+    "expected_sources": ["api_guide.md"],
+    "expected_keywords": ["6", "15"],
+    "reference": "保留最近 6 轮，15 分钟不活跃自动过期"
+  },
+  {
+    "id": "Q06",
+    "question": "签收后多久可以申请无理由退货？",
+    "answerable": true,
+    "expected_sources": ["product_policy.md"],
+    "expected_keywords": ["7", "退货"],
+    "reference": "签收后 7 天内可申请无理由退货，商品需完好、配件齐全"
+  },
+  {
+    "id": "Q07",
+    "question": "银行卡支付的退款一般几个工作日到账？",
+    "answerable": true,
+    "expected_sources": ["product_policy.md"],
+    "expected_keywords": ["银行卡", "3-7"],
+    "reference": "银行卡支付通常 3-7 个工作日到账"
+  },
+  {
+    "id": "Q08",
+    "question": "订单满多少钱包邮，不满收多少运费？",
+    "answerable": true,
+    "expected_sources": ["product_policy.md"],
+    "expected_keywords": ["99", "8"],
+    "reference": "满 99 元包邮，未满 99 元收取 8 元运费"
+  },
+  {
+    "id": "Q09",
+    "question": "教学账号的用户名和密码是什么？",
+    "answerable": true,
+    "expected_sources": ["faq.md"],
+    "expected_keywords": ["alice"],
+    "reference": "教学账号：alice / alice123，bob / bob123"
+  },
+  {
+    "id": "Q10",
+    "question": "订单 A1001 到哪了？",
+    "answerable": true,
+    "expected_sources": ["faq.md"],
+    "expected_keywords": ["A1001", "已发货"],
+    "reference": "订单 A1001：无线降噪耳机，已发货，预计 2026-12-27 送达"
+  },
+  {
+    "id": "N01",
+    "question": "公司年会什么时候举办？",
+    "answerable": false,
+    "expected_sources": [],
+    "expected_keywords": [],
+    "reference": "知识库未涉及公司年会"
+  },
+  {
+    "id": "N02",
+    "question": "火星上有几座金字塔？",
+    "answerable": false,
+    "expected_sources": [],
+    "expected_keywords": [],
+    "reference": "知识库未涉及火星地理"
+  },
+  {
+    "id": "N03",
+    "question": "支持用比特币支付吗？",
+    "answerable": false,
+    "expected_sources": [],
+    "expected_keywords": [],
+    "reference": "知识库未涉及加密货币支付"
+  }
+]
