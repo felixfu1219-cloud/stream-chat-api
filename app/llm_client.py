@@ -118,6 +118,7 @@ async def _open_stream(
     persona: str = "default",
     history: list[dict[str, str]] | None = None,
     model: str = "fast",  # D20-1: 模型别名
+    context: str | None = None,  # D25: RAG 资料块
 ):
     """建立到 DeepSeek 的流式连接（这一步失败才重试）。
 
@@ -134,7 +135,7 @@ async def _open_stream(
         base_url=DEEPSEEK_BASE_URL,
         timeout=LLM_REQUEST_TIMEOUT,
     )
-    messages = build_messages(message, persona=persona, history=history)
+    messages = build_messages(message, persona=persona, history=history, context=context)
     stream = await client.chat.completions.create(
         model=get_model(model),  # D20-1: 别名 → 真实模型名
         messages=messages,
@@ -153,6 +154,7 @@ async def _real_stream(
     history: list[dict[str, str]] | None = None,
     usage_sink: dict | None = None,  # D19b: 可选容器，流结束时把 usage 写进来
     model: str = "fast",  # D20-1: 模型别名
+    context: str | None = None,  # D25: RAG 资料块
 ) -> AsyncIterator[str]:
     """真实流式调用：边生成边 yield（保持实时性）+ 建连阶段重试。
 
@@ -168,7 +170,7 @@ async def _real_stream(
     for attempt in range(1, 4):  # 最多 3 次
         client = None
         try:
-            client, stream = await _open_stream(message, temperature, persona, history, model)
+            client, stream = await _open_stream(message, temperature, persona, history, model, context)
             async with client:
                 async for chunk in stream:
                     # D19b: 捕获末块 usage 并写进 usage_sink（转成纯 dict，与 SDK 解耦）
@@ -218,6 +220,7 @@ async def stream_chat(
     history: list[dict[str, str]] | None = None,
     usage_sink: dict | None = None,  # D19b: 可选容器，流结束时把 usage 写进来
     model: str = "fast",  # D20-1: 模型别名，见 app.models
+    context: str | None = None,  # D25: RAG 资料块
 ) -> AsyncIterator[str]:
     """统一入口：根据是否有 key 选择真实/模拟流。
 
@@ -238,7 +241,7 @@ async def stream_chat(
     if use_mock:
         stream: AsyncIterator[str] = _mock_stream(message, temperature)
     else:
-        stream = _real_stream(message, temperature, persona, history, usage_sink, model)
+        stream = _real_stream(message, temperature, persona, history, usage_sink, model, context)
     async for token in stream:
         yield token
 
@@ -271,6 +274,7 @@ async def stream_chat_with_tools(
     history: list[dict[str, str]] | None = None,
     usage_sink: dict | None = None,
     model: str = "fast",
+    context: str | None = None,  # D25: RAG 资料块
 ) -> AsyncIterator[str]:
     """两阶段工具调用 + 流式最终答复（D20-3）。
 
@@ -297,7 +301,7 @@ async def stream_chat_with_tools(
             base_url=DEEPSEEK_BASE_URL,
             timeout=LLM_REQUEST_TIMEOUT,
         ) as client:
-            messages = build_messages(message, persona=persona, history=history)
+            messages = build_messages(message, persona=persona, history=history, context=context)
             model_name = get_model(model)
 
             # 第 1 轮：非流式，带 tools，让模型决定要不要查订单

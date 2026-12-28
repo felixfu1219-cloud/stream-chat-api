@@ -33,6 +33,7 @@ from app.logging_config import get_logger, setup_logging
 from app.middleware import access_log_middleware
 from app.models import list_model_aliases  # D20-1: 模型别名注册表
 from app.prompts import list_personas  # D17: 可用 Prompt 模板列表
+from app.rag.pipeline import get_index, retrieve_context  # D25: RAG 检索编排
 from app.ratelimit import rate_limit_dependency  # D11: 限流依赖
 from app.session import append_turn, get_history, get_or_create  # D20-2: 会话记忆
 from app.usage import build_usage_event  # D19b: 用量事件格式化
@@ -106,6 +107,16 @@ class ChatRequest(BaseModel):
     use_tools: bool = Field(
         default=False,             # D20-3: 开启后走两阶段工具调用（需真实 API key）
         description="是否启用客服工具调用（如查询订单状态）",
+    )
+    use_rag: bool = Field(
+        default=False,             # D25: 默认关闭，保持历史行为与回归不变
+        description="是否启用知识库检索增强（RAG），回答带 [1][2] 引用",
+    )
+    top_k: int = Field(
+        default=3,                 # D25: 重排后注入 Prompt 的资料条数
+        ge=1,
+        le=10,
+        description="RAG 注入的资料块数量（1~10）",
     )
 
 
@@ -281,6 +292,8 @@ async def event_stream(
     model: str = "fast",  # D20-1: 模型别名
     session_id: str | None = None,  # D20-2: 会话 ID
     use_tools: bool = False,  # D20-3: 是否启用工具调用
+    use_rag: bool = False,  # D25: 是否启用 RAG
+    top_k: int = 3,  # D25: 注入的资料块数量
 ):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
@@ -298,11 +311,27 @@ async def event_stream(
     sid = get_or_create(session_id)
     history = get_history(sid)
 
+    # D25: 开启 RAG 且未显式指定 persona 时，自动切到 rag 模板；
+    # [META] 回显的是最终生效的 persona
+    if use_rag and persona == "default":
+        persona = "rag"
+
+    # D25: RAG 检索必须在 [META] 之前完成，这样客户端能第一时间拿到 rag_hits
+    # use_rag=False 时零检索开销、rag_hits=0，历史行为完全不变
+    rag_context = ""
+    rag_hits = 0
+    if use_rag:
+        store, provider = get_index()
+        ctx = retrieve_context(message, store, provider, top_k=top_k)
+        rag_context, rag_hits = ctx.text, len(ctx.hits)
+
     # 先发一个"元数据"事件，带上当前用户和本次请求参数
-    # （D10 username，D17 persona，D20-1 model，D20-2 session_id，D20-3 use_tools）
+    # （D10 username，D17 persona，D20-1 model，D20-2 session_id，
+    #   D20-3 use_tools，D25 use_rag/rag_hits）
     yield (
         f"data: [META] user={username} temperature={temperature} "
-        f"persona={persona} model={model} session_id={sid} use_tools={int(use_tools)}\n\n"
+        f"persona={persona} model={model} session_id={sid} "
+        f"use_tools={int(use_tools)} use_rag={int(use_rag)} rag_hits={rag_hits}\n\n"
     )
 
     # D19b: 建一个空字典，让 stream_chat 在流结束时把 usage 写进来
@@ -320,10 +349,12 @@ async def event_stream(
     # D20-3: use_tools=True 时切换到两阶段工具调用链路，其余请求保持纯流式不变。
     chat_fn = stream_chat_with_tools if use_tools else stream_chat
     try:
-        async for token in chat_fn(
-            message, temperature, persona=persona, usage_sink=usage_sink,
-            model=model, history=history,
-        ):
+        call_kwargs = dict(
+            persona=persona, usage_sink=usage_sink, model=model, history=history
+        )
+        if rag_context:
+            call_kwargs["context"] = rag_context  # 仅 RAG 命中时透传，保持旧调用方零影响
+        async for token in chat_fn(message, temperature, **call_kwargs):
             reply_parts.append(token)
             yield f"data: {token}\n\n"
         succeeded = True
@@ -375,6 +406,8 @@ async def chat_stream(
             payload.model,
             payload.session_id,
             payload.use_tools,
+            payload.use_rag,
+            payload.top_k,
         ),
         media_type="text/event-stream",
         headers={

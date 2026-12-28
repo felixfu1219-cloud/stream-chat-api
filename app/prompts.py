@@ -127,6 +127,18 @@ PROMPTS: dict[str, PromptTemplate] = {
             ),
         ),
     ),
+    # ⑥ RAG 模板：D25 带引用回答，只依据注入的 [1][2] 资料块
+    "rag": PromptTemplate(
+        name="rag",
+        description="知识库问答：只依据带编号资料回答并标注 [n]，无依据时明确拒答",
+        system=(
+            "角色：知识库问答助手。\n"
+            "任务：只依据下方注入的带编号参考资料回答用户问题。\n"
+            "约束：每条结论都要带 [n] 引用；资料未覆盖时明确说明「知识库中未找到相关信息」，"
+            "不得用自身知识补全或编造；不输出资料块以外的来源；单次回复不超过 3 句话。\n"
+            "格式：先给结论并标注 [n]，再列出关键依据。"
+        ),
+    ),
 }
 
 
@@ -144,24 +156,35 @@ def build_messages(
     user_message: str,
     persona: str = "default",
     history: list[dict[str, str]] | None = None,
+    context: str | None = None,  # D25: RAG 检索到的带 [1][2] 编号资料块
 ) -> list[dict[str, str]]:
     """把 模板 + 本轮输入 + 历史对话 组装成 OpenAI 格式的 messages 数组。
 
     顺序很重要（模型按数组顺序理解上下文）：
         1. system   —— 全局规则，永远第一条
-        2. few-shot —— 样例对（user/assistant 交替），教会模型格式
-        3. history  —— 历史多轮对话，提供"记忆"
-        4. user     —— 本轮输入，永远最后一条
+        2. context  —— D25: RAG 资料块（可选，独立 system 消息，与规则分离）
+        3. few-shot —— 样例对（user/assistant 交替），教会模型格式
+        4. history  —— 历史多轮对话，提供"记忆"
+        5. user     —— 本轮输入，永远最后一条
 
     参数：
         user_message: 用户本轮输入
         persona:      模板名，见 PROMPTS
         history:      可选的历史消息，形如 [{"role":"user","content":"..."}, ...]
+        context:      可选的 RAG 资料块；不传时行为与 D17 完全一致
     """
     template = get_template(persona)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": template.system},
     ]
+
+    if context and context.strip():
+        messages.append(
+            {
+                "role": "system",
+                "content": f"以下是检索到的参考资料，回答时只能依据它们：\n{context}",
+            }
+        )
 
     # Few-shot：把样例以 user/assistant 消息对的形式插进去，模型会模仿这个模式
     for example in template.examples:
