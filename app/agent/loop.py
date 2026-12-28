@@ -55,13 +55,19 @@ class ToolCallRecord:
 
 @dataclass(frozen=True)
 class AgentResult:
-    """单步 ReAct 的结果：最终文本 + 工具调用记录 + 回填后的完整消息。"""
+    """ReAct 的结果：最终文本 + 工具调用记录 + 回填后的完整消息。
+
+    D31 起增加 steps / llm_calls 两个可观测字段（有默认值），
+    单步 run_step 与多步 run_agent 共用同一结果类型，便于 D33 Trace / D34 SSE 复用。
+    """
 
     final_text: str
-    finish_reason: str  # "no_tool" 模型未调工具 | "final" 回填后得到最终答复
+    finish_reason: str  # 单步："no_tool" | "final"；多步另见 runner.STOP_REASONS
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] = field(default_factory=dict)
+    steps: int = 1  # 决策轮数（模型思考了几轮）
+    llm_calls: int = 0  # 实际 LLM 调用次数（决策轮 + 最终生成轮）
 
 
 def create_client():
@@ -156,8 +162,13 @@ def _execute_tool_calls(
     tool_calls: list[Any],
     *,
     step: int = 1,
+    timeout: float | None = None,
 ) -> tuple[list[dict[str, str]], list[ToolCallRecord]]:
-    """执行模型请求的全部工具调用，返回 (回填用的 tool 消息, 调用记录)。"""
+    """执行模型请求的全部工具调用，返回 (回填用的 tool 消息, 调用记录)。
+
+    timeout 为空时使用工具自身默认超时（ToolSpec.timeout，D29 默认 2s）；
+    多步循环（D31）可传入统一的 guard.tool_timeout 收紧单次工具耗时。
+    """
     tool_messages: list[dict[str, str]] = []
     records: list[ToolCallRecord] = []
     for tc in tool_calls:
@@ -166,7 +177,7 @@ def _execute_tool_calls(
         arguments = getattr(fn, "arguments", "{}") or "{}"
         started = time.perf_counter()
         # safe_call 永不抛异常：成功/失败都是可回填给模型的 JSON 信封
-        result = registry.safe_call(name, arguments)
+        result = registry.safe_call(name, arguments, timeout=timeout)
         duration_ms = round((time.perf_counter() - started) * 1000, 3)
 
         try:
@@ -235,6 +246,8 @@ async def run_step(
                 tool_calls=[],
                 messages=messages,
                 usage=usage,
+                steps=1,
+                llm_calls=1,
             )
 
         messages.append(_dump_assistant_message(assistant_msg))
@@ -251,6 +264,8 @@ async def run_step(
             tool_calls=records,
             messages=messages,
             usage=usage,
+            steps=1,
+            llm_calls=2,
         )
     except LLMError:
         raise
