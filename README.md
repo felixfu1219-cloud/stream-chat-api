@@ -216,6 +216,19 @@ examples/
   d17_prompt_demo.py                    # D17: Prompt 模板与 messages 组装
   d17_compare_live.py                   # D17: 真实 API 效果对比
   test_d8.py ~ test_d12.py, test_d16, test_d17  # 各阶段测试
+  test_d19_integration.py, test_d20_stage1.py   # 阶段 1 集成与综合验收
+  test_d28_stage2.py                            # 阶段 2 综合验收
+  d20_*_practice.py, d21_*_practice.py ~ d27_*_practice.py  # D20-D27 练习与验收
+  eval_questions.json                           # D26 评测题库（10 有依据 + 3 无依据）
+app/rag/
+  loader.py, chunker.py                         # D21: 文档加载与滑动窗口切分
+  embedding.py                                  # D22: Embedding 抽象 + Hash/Local/Api 三档
+  vectorstore.py, retriever.py                  # D23: 向量库、兼容校验与 Top-K 召回
+  reranker.py, pipeline.py                      # D24/D25/D27: 重排、编排、持久化与字数预算
+  eval.py                                       # D26: 检索层与生成层评估
+data/
+  docs/                                         # 知识库（api_guide.md / product_policy.md / faq.md）
+  index/store.json                              # 运行产物：落盘索引（不进版本库）
 notes/
   D6.md, D6_练习任务.md                  # D6 学习笔记
 locustfile.py        # D13: 压测脚本
@@ -354,8 +367,47 @@ resp2 = await client.chat.completions.create(
 
 > 真实模型的 chunk 是词/短语粒度（如"我是"、" your"），一个 token 可能 1~N 个字，不是严格一字一字。前端只管拼接 `data:` 内容即可，不要假设一个 chunk 一个字。
 
+## 阶段 2 进展（RAG 检索增强）
+
+从 D21 到 D28，把「用户问题」变成「带 `[1][2]` 引用的可追溯回答」，并建立了可复现的评估体系。
+
+- [x] D21：文档加载与切分（`app/rag/loader.py`、`chunker.py`；3 篇知识库文档 → 14 个 chunk，滑动窗口 120 / overlap 30）
+- [x] D22：Embedding 抽象（`app/rag/embedding.py`；128 维字符 n-gram 哈希向量 + L2 归一化，预留 local / api 档）
+- [x] D23：向量库与召回（`app/rag/vectorstore.py`、`retriever.py`；`model_name`/`dim` 兼容校验，全库归一化矩阵点积 Top-K）
+- [x] D24：启发式重排（`app/rag/reranker.py`；关键词 / 精确路径 / 标题同义别名 / 位置先验，量化重排收益）
+- [x] D25：RAG 接入 `/chat/stream`（`app/prompts.py` 的 `rag` 模板 + `app/rag/pipeline.py` 编排；`[META]` 回显 `use_rag`/`rag_hits`，带引用回答、知识库外拒答）
+- [x] D26：Evals 评估体系（`app/rag/eval.py` + `examples/eval_questions.json`；离线检索指标与真实生成层抽样评估）
+- [x] D27：索引持久化与字数预算（`VectorStore.save/load` 原子落盘到 `data/index/store.json`；`budget_hits` 按整块裁剪并重编 `[1][2]`）
+- [x] D28：阶段 2 综合验收（`examples/test_d28_stage2.py`；全仓 20 个脚本全绿）
+
+### 阶段 2 验收结果
+
+| 层次 | 指标 | 结果 |
+|------|------|------|
+| 检索层（离线、零 token） | `recall@3` / `hit@3` | `1.000` / `1.000`（10 道有依据题 + 3 道无依据题） |
+| 纯向量召回 vs 启发式重排 | Top-1 / MRR | `0.700 → 0.900` / `0.817 → 0.950` |
+| 生成层（真实 DeepSeek 抽样） | 引用率 / 无依据拒答率 | `100%` / `100%` |
+| 成本与注入控制 | 字数预算 150 → 1200 | `prompt=183` → `prompt=353`（命中块数 1 → 3） |
+| 工程化 | 索引重启复用 | 已有磁盘索引时 0 次重建，`rebuild_index()` 强制重建 |
+
+开启 RAG 只需在 `/chat/stream` 请求体加 `"use_rag": true`（可选 `top_k` 1~10、`max_context_chars` 100~4000）；未开启时零检索开销，`persona` 保持原值、`rag_hits=0`，历史行为完全不变。
+
+一键回归全部 20 个脚本（阶段 0 + 阶段 1 + 阶段 2）：
+
+```bash
+for f in examples/test_*.py examples/d20_*_practice.py \
+         examples/d21_chunk_practice.py examples/d22_embedding_practice.py \
+         examples/d23_retrieval_practice.py examples/d24_rerank_practice.py \
+         examples/d25_rag_stream_practice.py examples/d26_eval_practice.py \
+         examples/d27_persistence_budget_practice.py; do
+  .venv/Scripts/python.exe "$f" || break
+done
+```
+
+> 说明：`data/index/store.json` 是运行产物，已加入 `.gitignore`；首次请求或文档变更后自动构建/重建索引。
+
 ## 后续规划
 
-- **阶段 2**：RAG 检索增强（向量库、文档切分、召回重排）
-- **阶段 3**：Agent 与工具调用、Evals 评估体系
+- [x] **阶段 2**：RAG 检索增强（向量库、文档切分、召回重排、Evals 与持久化）
+- **阶段 3**：Agent 与工具调用、Evals 评估体系深化
 - **阶段 4**：Docker / CI-CD 完整部署
