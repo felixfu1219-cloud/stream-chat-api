@@ -179,9 +179,11 @@ def test_real_rag_if_key():
         assert r.status_code == 200
         # SSE 正文是一行一个 token，必须无分隔符拼接还原完整回复
         # （用 "\n".join 会把 [1] 拆成三行，导致误判）
+        # 只排除明确的控制事件：模型可能把引用 "[1]" 的 "[" 单独流成一个 token
+        event_prefixes = ("data: [META]", "data: [USAGE]", "data: [ERROR]", "data: [DONE]")
         body = "".join(
             line[6:] for line in r.text.splitlines()
-            if line.startswith("data: ") and not line.startswith("data: [")
+            if line.startswith("data: ") and not line.startswith(event_prefixes)
         )
         assert "[1]" in body, f"回答应带 [1] 引用：{body}"
         print("      有依据回答：" + body[:160])
@@ -193,7 +195,7 @@ def test_real_rag_if_key():
         )
         body2 = "".join(
             line[6:] for line in r2.text.splitlines()
-            if line.startswith("data: ") and not line.startswith("data: [")
+            if line.startswith("data: ") and not line.startswith(event_prefixes)
         )
         print("      无依据拒答：" + body2[:160])
         assert any(k in body2 for k in ("知识库", "资料", "未找到", "没有相关")), "知识库外问题应明确拒答"

@@ -33,6 +33,9 @@ from app.rag.vectorstore import VectorStore
 
 REFUSAL_KEYWORDS = ("知识库", "资料", "未找到", "没有相关", "未提及")
 CITATION_PATTERN = re.compile(r"\[\d+\]")
+# SSE 控制事件前缀：只有这些行不算正文。
+# 不能笼统地用 "data: [" 判断——模型可能把引用 "[1]" 的 "[" 单独流成一个 token。
+SSE_EVENT_PREFIXES = ("data: [META]", "data: [USAGE]", "data: [ERROR]", "data: [DONE]")
 
 
 @dataclass(frozen=True)
@@ -275,7 +278,7 @@ def evaluate_generation(
             body = "".join(
                 line[6:]
                 for line in r.text.splitlines()
-                if line.startswith("data: ") and not line.startswith("data: [")
+                if line.startswith("data: ") and not line.startswith(SSE_EVENT_PREFIXES)
             )
             usage_line = next(
                 (line[6:] for line in r.text.splitlines() if line.startswith("data: [USAGE] ")),
