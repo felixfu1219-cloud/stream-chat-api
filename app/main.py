@@ -118,6 +118,12 @@ class ChatRequest(BaseModel):
         le=10,
         description="RAG 注入的资料块数量（1~10）",
     )
+    max_context_chars: int = Field(
+        default=700,               # D27: 注入资料总字数预算，防止 prompt token 失控
+        ge=100,
+        le=4000,
+        description="RAG 注入资料的总字数预算（100~4000）",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -294,6 +300,7 @@ async def event_stream(
     use_tools: bool = False,  # D20-3: 是否启用工具调用
     use_rag: bool = False,  # D25: 是否启用 RAG
     top_k: int = 3,  # D25: 注入的资料块数量
+    max_context_chars: int = 700,  # D27: 注入资料总字数预算
 ):
     """SSE 事件流生成器：把 token 包装成 SSE 协议格式。
 
@@ -322,7 +329,9 @@ async def event_stream(
     rag_hits = 0
     if use_rag:
         store, provider = get_index()
-        ctx = retrieve_context(message, store, provider, top_k=top_k)
+        ctx = retrieve_context(
+            message, store, provider, top_k=top_k, max_chars=max_context_chars
+        )
         rag_context, rag_hits = ctx.text, len(ctx.hits)
 
     # 先发一个"元数据"事件，带上当前用户和本次请求参数
@@ -408,6 +417,7 @@ async def chat_stream(
             payload.use_tools,
             payload.use_rag,
             payload.top_k,
+            payload.max_context_chars,
         ),
         media_type="text/event-stream",
         headers={

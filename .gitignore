@@ -10,6 +10,9 @@ venv/
 # 压测生成的报告（运行产物，不进版本库）
 reports/
 
+# RAG 索引文件（运行产物，服务启动时自动重建）
+data/index/
+
 # WorkBuddy 项目内部数据，不进作品集仓库
 .workbuddy/
 
